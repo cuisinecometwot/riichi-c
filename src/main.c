@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <glib.h>
 #include "game.h"
 #include "ui.h"
 #include "ai.h"
@@ -9,10 +10,10 @@
 void print_instructions() {
     printf("=== RIICHI MAHJONG GAME ===\n");
     printf("Controls:\n");
-    printf("1-9: Select tile to discard\n");
-    printf("R: Declare Riichi\n");
-    printf("P: Pass action\n");
-    printf("Q: Quit game\n");
+    printf("Click on tile buttons to select tiles\n");
+    printf("Click action buttons (Chi, Pon, Kan, Ron, Pass)\n");
+    printf("Click Riichi button to declare Riichi\n");
+    printf("Click Quit button to exit\n");
     printf("\n");
     printf("Game Rules:\n");
     printf("- Tonpuusen (East round only)\n");
@@ -20,87 +21,72 @@ void print_instructions() {
     printf("- Goal: Create a valid hand with 4 sets of 3 + 1 pair\n");
     printf("- Valid sets: Triplets (same tiles) or Runs (consecutive tiles)\n");
     printf("\n");
-    printf("Press Enter to start...");
-    getchar();
+    printf("Starting game...\n");
 }
 
-void check_other_players_actions(Game* game, Tile discarded_tile);
-void handle_ron(Game* game, int player_id, Tile winning_tile);
-void handle_tsumo(Game* game, int player_id);
-void handle_chi(Game* game, int player_id, Tile tile);
-void handle_pon(Game* game, int player_id, Tile tile);
-void handle_kan(Game* game, int player_id, Tile tile);
+void check_other_players_actions(Game* game, GameUI* ui, Tile discarded_tile);
+void handle_ron(Game* game, GameUI* ui, int player_id, Tile winning_tile);
+void handle_tsumo(Game* game, GameUI* ui, int player_id);
+void handle_chi(Game* game, GameUI* ui, int player_id, Tile tile);
+void handle_pon(Game* game, GameUI* ui, int player_id, Tile tile);
+void handle_kan(Game* game, GameUI* ui, int player_id, Tile tile);
 
-void game_loop(Game* game) {
-    bool game_running = true;
+// Global variables for game state
+static Game* g_game = NULL;
+static GameUI* g_ui = NULL;
+static guint game_timer = 0;
+
+// Timer callback for AI turns
+static gboolean ai_turn_timer(gpointer data) {
+    if (g_game->state == GAME_STATE_END) {
+        return G_SOURCE_REMOVE; // Stop timer if game ended
+    }
     
-    while (game_running && !is_game_over(game)) {
-        // Vẽ giao diện
-        draw_game_board(game->players, game->current_player, 
-                       game->wall_tiles, game->wall_count);
-        
-        // Xử lý lượt chơi
-        if (game->current_player == 0) {
-            // Lượt của người chơi
-            handle_player_turn(game);
-        } else {
-            // Lượt của AI
-            handle_ai_turn(game);
-        }
-        
-        // Kiểm tra kết thúc game
-        if (is_game_over(game)) {
-            show_message("Game Over!");
-            game_running = false;
-        }
+    if (g_game->current_player == 0) {
+        // Player's turn - start player turn
+        handle_player_turn(g_game, g_ui);
+        return G_SOURCE_CONTINUE;
+    } else {
+        // AI's turn
+        handle_ai_turn(g_game, g_ui);
+        draw_game_board(g_ui);
+        return G_SOURCE_CONTINUE;
     }
 }
 
-void handle_player_turn(Game* game) {
+void game_loop(Game* game, GameUI* ui) {
+    g_game = game;
+    g_ui = ui;
+    
+    // Start AI timer
+    game_timer = g_timeout_add(2000, ai_turn_timer, NULL); // 2 seconds
+    
+    // GTK main loop will handle the game
+    gtk_main();
+}
+
+void handle_player_turn(Game* game, GameUI* ui) {
     Player* player = game->players[0];
     
-    // Rút bài
-    Tile drawn_tile = draw_tile(game);
-    add_tile_to_hand(player, drawn_tile);
-    sort_hand(player);
-    
-    show_message("You drew a tile. Select tile to discard:");
+    // Kiểm tra tsumo trước
+    if (can_tsumo(player)) {
+        show_message(ui, "You can Tsumo! Check your hand.");
+        // TODO: Add tsumo button or auto-tsumo
+    }
     
     // Hiển thị giao diện
-    draw_game_board(game->players, game->current_player, 
-                   game->wall_tiles, game->wall_count);
+    draw_game_board(ui);
     
-    // Lấy input từ người chơi
-    int selection = show_hand_selection(player);
-    
-    if (selection == -1) {
-        // Quit
-        game->state = GAME_STATE_END;
-        return;
-    } else if (selection == -2) {
-        // Riichi
-        if (check_riichi_conditions(player)) {
-            player->is_riichi = true;
-            game->riichi_sticks++;
-            show_message("Riichi declared!");
-        } else {
-            show_message("Cannot declare Riichi!");
-        }
-        return;
-    } else if (selection >= 1 && selection <= player->hand_size) {
-        // Loại bài
-        Tile discarded_tile = remove_tile_from_hand(player, selection - 1);
-        game_discard_tile(game, 0, discarded_tile);
-        
-        // Kiểm tra các hành động có thể thực hiện
-        check_other_players_actions(game, discarded_tile);
-        
-        // Chuyển lượt
-        next_player(game);
+    // Hiển thị message cho người chơi
+    if (player->hand_size < 14) {
+        show_message(ui, "Click 'Draw Tile' to draw a tile, then click on a tile to discard:");
+    } else {
+        show_message(ui, "Your turn. Click on a tile to discard:");
+        show_hand_selection(ui, player);
     }
 }
 
-void handle_ai_turn(Game* game) {
+void handle_ai_turn(Game* game, GameUI* ui) {
     Player* ai_player = game->players[game->current_player];
     
     // Rút bài
@@ -123,16 +109,19 @@ void handle_ai_turn(Game* game) {
     // Hiển thị thông báo
     char message[100];
     snprintf(message, sizeof(message), "%s discarded a tile", ai_player->name);
-    show_message(message);
+    show_message(ui, message);
+    
+    // Cập nhật giao diện
+    draw_game_board(ui);
     
     // Kiểm tra các hành động có thể thực hiện
-    check_other_players_actions(game, discarded_tile);
+    check_other_players_actions(game, ui, discarded_tile);
     
     // Chuyển lượt
     next_player(game);
 }
 
-void check_other_players_actions(Game* game, Tile discarded_tile) {
+void check_other_players_actions(Game* game, GameUI* ui, Tile discarded_tile) {
     int discarder = game->current_player;
     
     // Kiểm tra từng người chơi khác
@@ -144,17 +133,13 @@ void check_other_players_actions(Game* game, Tile discarded_tile) {
         // Kiểm tra Ron
         if (can_ron(player, discarded_tile)) {
             if (i == 0) {
-                // Người chơi có thể ron
-                show_action_menu(player, discarded_tile);
-                int action = get_player_input(player);
-                if (action == 4) { // Ron
-                    handle_ron(game, i, discarded_tile);
-                    return;
-                }
+                // Người chơi có thể ron - sẽ được xử lý qua UI
+                show_action_menu(ui, player, discarded_tile);
+                return;
             } else {
                 // AI ron
                 if (ai_wants_ron(player, discarded_tile)) {
-                    handle_ron(game, i, discarded_tile);
+                    handle_ron(game, ui, i, discarded_tile);
                     return;
                 }
             }
@@ -163,15 +148,11 @@ void check_other_players_actions(Game* game, Tile discarded_tile) {
         // Kiểm tra Kan (chỉ người chơi tiếp theo)
         if (i == get_next_player(game, discarder) && can_kan(player, discarded_tile)) {
             if (i == 0) {
-                show_action_menu(player, discarded_tile);
-                int action = get_player_input(player);
-                if (action == 3) { // Kan
-                    handle_kan(game, i, discarded_tile);
-                    return;
-                }
+                show_action_menu(ui, player, discarded_tile);
+                return;
             } else {
                 if (ai_wants_kan(player, discarded_tile)) {
-                    handle_kan(game, i, discarded_tile);
+                    handle_kan(game, ui, i, discarded_tile);
                     return;
                 }
             }
@@ -180,15 +161,11 @@ void check_other_players_actions(Game* game, Tile discarded_tile) {
         // Kiểm tra Pon
         if (can_pon(player, discarded_tile)) {
             if (i == 0) {
-                show_action_menu(player, discarded_tile);
-                int action = get_player_input(player);
-                if (action == 2) { // Pon
-                    handle_pon(game, i, discarded_tile);
-                    return;
-                }
+                show_action_menu(ui, player, discarded_tile);
+                return;
             } else {
                 if (ai_wants_pon(player, discarded_tile)) {
-                    handle_pon(game, i, discarded_tile);
+                    handle_pon(game, ui, i, discarded_tile);
                     return;
                 }
             }
@@ -197,15 +174,11 @@ void check_other_players_actions(Game* game, Tile discarded_tile) {
         // Kiểm tra Chi (chỉ người chơi bên trái)
         if (i == get_next_player(game, discarder) && can_chi(player, discarded_tile)) {
             if (i == 0) {
-                show_action_menu(player, discarded_tile);
-                int action = get_player_input(player);
-                if (action == 1) { // Chi
-                    handle_chi(game, i, discarded_tile);
-                    return;
-                }
+                show_action_menu(ui, player, discarded_tile);
+                return;
             } else {
                 if (ai_wants_chi(player, discarded_tile)) {
-                    handle_chi(game, i, discarded_tile);
+                    handle_chi(game, ui, i, discarded_tile);
                     return;
                 }
             }
@@ -213,12 +186,12 @@ void check_other_players_actions(Game* game, Tile discarded_tile) {
     }
 }
 
-void handle_ron(Game* game, int player_id, Tile winning_tile) {
+void handle_ron(Game* game, GameUI* ui, int player_id, Tile winning_tile) {
     Player* player = game->players[player_id];
     
     char message[100];
     snprintf(message, sizeof(message), "%s wins with Ron!", player->name);
-    show_message(message);
+    show_message(ui, message);
     
     // Tính điểm
     HandEvaluation evaluation = evaluate_hand(player, winning_tile, false);
@@ -226,20 +199,20 @@ void handle_ron(Game* game, int player_id, Tile winning_tile) {
     if (evaluation.is_valid) {
         snprintf(message, sizeof(message), "Score: %d han, %d fu = %d points", 
                 evaluation.total_han, evaluation.fu, evaluation.score);
-        show_message(message);
+        show_message(ui, message);
     } else {
-        show_message("Invalid hand!");
+        show_message(ui, "Invalid hand!");
     }
     
     game->state = GAME_STATE_END;
 }
 
-void handle_tsumo(Game* game, int player_id) {
+void handle_tsumo(Game* game, GameUI* ui, int player_id) {
     Player* player = game->players[player_id];
     
     char message[100];
     snprintf(message, sizeof(message), "%s wins with Tsumo!", player->name);
-    show_message(message);
+    show_message(ui, message);
     
     // Tính điểm
     HandEvaluation evaluation = evaluate_hand(player, player->hand[player->hand_size-1], true);
@@ -247,31 +220,31 @@ void handle_tsumo(Game* game, int player_id) {
     if (evaluation.is_valid) {
         snprintf(message, sizeof(message), "Score: %d han, %d fu = %d points", 
                 evaluation.total_han, evaluation.fu, evaluation.score);
-        show_message(message);
+        show_message(ui, message);
     } else {
-        show_message("Invalid hand!");
+        show_message(ui, "Invalid hand!");
     }
     
     game->state = GAME_STATE_END;
 }
 
-void handle_chi(Game* game, int player_id, Tile tile) {
+void handle_chi(Game* game, GameUI* ui, int player_id, Tile tile) {
     // TODO: Implement chi logic
-    show_message("Chi action (not fully implemented)");
+    show_message(ui, "Chi action (not fully implemented)");
     
     game->current_player = player_id;
 }
 
-void handle_pon(Game* game, int player_id, Tile tile) {
+void handle_pon(Game* game, GameUI* ui, int player_id, Tile tile) {
     // TODO: Implement pon logic
-    show_message("Pon action (not fully implemented)");
+    show_message(ui, "Pon action (not fully implemented)");
     
     game->current_player = player_id;
 }
 
-void handle_kan(Game* game, int player_id, Tile tile) {
+void handle_kan(Game* game, GameUI* ui, int player_id, Tile tile) {
     // TODO: Implement kan logic
-    show_message("Kan action (not fully implemented)");
+    show_message(ui, "Kan action (not fully implemented)");
     
     game->current_player = player_id;
 }
@@ -280,21 +253,25 @@ int main() {
     // In hướng dẫn
     print_instructions();
     
-    // Khởi tạo UI
-    init_ui();
-    
     // Tạo game
     Game* game = create_game();
     
     // Chia bài ban đầu
     deal_initial_hands(game);
     
+    // Tạo UI
+    GameUI* ui = create_game_ui(game);
+    init_ui(ui);
+    
     // Bắt đầu game loop
-    game_loop(game);
+    game_loop(game, ui);
     
     // Dọn dẹp
+    if (game_timer > 0) {
+        g_source_remove(game_timer);
+    }
     cleanup_game(game);
-    cleanup_ui();
+    cleanup_ui(ui);
     
     printf("Thanks for playing!\n");
     return 0;

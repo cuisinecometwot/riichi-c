@@ -61,13 +61,13 @@ const char* get_tile_display_string(Tile tile) {
     
     if (tile.type == TILE_HONOR) {
         switch (tile.value) {
-            case HONOR_EAST: return "東";
-            case HONOR_SOUTH: return "南";
-            case HONOR_WEST: return "西";
-            case HONOR_NORTH: return "北";
-            case HONOR_HAKU: return "白";
-            case HONOR_HATSU: return "發";
-            case HONOR_CHUN: return "中";
+            case HONOR_EAST: return "E";  // East
+            case HONOR_SOUTH: return "S"; // South
+            case HONOR_WEST: return "W";  // West
+            case HONOR_NORTH: return "N"; // North
+            case HONOR_HAKU: return "H";  // White
+            case HONOR_HATSU: return "G"; // Green
+            case HONOR_CHUN: return "R";  // Red
             default: return "?";
         }
     } else {

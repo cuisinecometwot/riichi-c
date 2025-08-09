@@ -1,239 +1,702 @@
 #include "ui.h"
+#include "rules.h"
 #include <string.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <gtk/gtk.h>
 
-void init_ui() {
-    initscr();
-    noecho();
-    cbreak();
-    curs_set(0);
-    keypad(stdscr, TRUE);
-    setup_colors();
-    clear();
-    refresh();
+GameUI* create_game_ui(Game* game) {
+    GameUI* ui = malloc(sizeof(GameUI));
+    ui->game = game;
+    ui->selected_tile_index = -1;
+    ui->waiting_for_tile_selection = false;
+    ui->waiting_for_action = false;
+    ui->action_callback_player = -1;
+    ui->tile_width = 40;
+    ui->tile_height = 60;
+    ui->tile_surface = NULL;
+    return ui;
 }
 
-void cleanup_ui() {
-    endwin();
+void init_ui(GameUI* ui) {
+    gtk_init(NULL, NULL);
+    
+    // Add CSS styling for highlighted buttons
+    GtkCssProvider* provider = gtk_css_provider_new();
+    const char* css = 
+        ".highlight-button {\n"
+        "    background-color: #4CAF50;\n"
+        "    color: white;\n"
+        "    border: 2px solid #45a049;\n"
+        "    font-weight: bold;\n"
+        "}\n"
+        ".normal-button {\n"
+        "    background-color: #f0f0f0;\n"
+        "    color: black;\n"
+        "    border: 1px solid #ccc;\n"
+        "}\n"
+        ".normal-button:disabled {\n"
+        "    background-color: #cccccc;\n"
+        "    color: #666666;\n"
+        "}\n";
+    gtk_css_provider_load_from_data(provider, css, -1, NULL);
+    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+        GTK_STYLE_PROVIDER(provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
+    
+    // Tạo cửa sổ chính
+    ui->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(ui->window), "Riichi Mahjong");
+    gtk_window_set_default_size(GTK_WINDOW(ui->window), 1200, 800);
+    g_signal_connect(ui->window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    
+    // Tạo layout chính
+    ui->main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_container_add(GTK_CONTAINER(ui->window), ui->main_box);
+    
+    // Tạo vùng thông tin người chơi
+    GtkWidget* info_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_box_pack_start(GTK_BOX(ui->main_box), info_box, FALSE, FALSE, 5);
+    
+    for (int i = 0; i < 4; i++) {
+        char info_text[100];
+        snprintf(info_text, sizeof(info_text), "%s: %d", 
+                ui->game->players[i]->name, ui->game->players[i]->score);
+        GtkWidget* label = gtk_label_new(info_text);
+        gtk_box_pack_start(GTK_BOX(info_box), label, TRUE, TRUE, 5);
+    }
+    
+    // Tạo vùng game chính
+    ui->game_area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(ui->game_area, 1000, 400);
+    g_signal_connect(ui->game_area, "draw", G_CALLBACK(on_draw), ui);
+    g_signal_connect(ui->game_area, "button-press-event", G_CALLBACK(on_game_area_button_press), ui);
+    gtk_widget_add_events(ui->game_area, GDK_BUTTON_PRESS_MASK);
+    gtk_box_pack_start(GTK_BOX(ui->main_box), ui->game_area, TRUE, TRUE, 5);
+    
+    // Tạo vùng điều khiển
+    ui->control_area = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_box_pack_start(GTK_BOX(ui->main_box), ui->control_area, FALSE, FALSE, 5);
+    
+    // Tạo buttons cho bài trong tay
+    GtkWidget* hand_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_box_pack_start(GTK_BOX(ui->control_area), hand_box, TRUE, TRUE, 5);
+    
+    for (int i = 0; i < 14; i++) {
+        char button_text[10];
+        snprintf(button_text, sizeof(button_text), "%d", i + 1);
+        ui->hand_buttons[i] = gtk_button_new_with_label(button_text);
+        gtk_widget_set_size_request(ui->hand_buttons[i], 40, 60);
+        g_signal_connect(ui->hand_buttons[i], "clicked", 
+                        G_CALLBACK(on_tile_button_clicked), ui);
+        gtk_box_pack_start(GTK_BOX(hand_box), ui->hand_buttons[i], FALSE, FALSE, 2);
+        gtk_widget_hide(ui->hand_buttons[i]);
+    }
+    
+    // Tạo action buttons
+    GtkWidget* action_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_box_pack_start(GTK_BOX(ui->control_area), action_box, FALSE, FALSE, 5);
+    
+    const char* action_names[] = {"Chi", "Pon", "Kan", "Ron", "Pass"};
+    for (int i = 0; i < 5; i++) {
+        ui->action_buttons[i] = gtk_button_new_with_label(action_names[i]);
+        g_signal_connect(ui->action_buttons[i], "clicked", 
+                        G_CALLBACK(on_action_button_clicked), ui);
+        gtk_box_pack_start(GTK_BOX(action_box), ui->action_buttons[i], FALSE, FALSE, 2);
+        gtk_widget_hide(ui->action_buttons[i]);
+    }
+    
+    // Tạo Riichi button
+    ui->riichi_button = gtk_button_new_with_label("Riichi");
+    g_signal_connect(ui->riichi_button, "clicked", 
+                    G_CALLBACK(on_riichi_button_clicked), ui);
+    gtk_box_pack_start(GTK_BOX(ui->control_area), ui->riichi_button, FALSE, FALSE, 5);
+    
+    // Tạo Draw Tile button
+    ui->draw_tile_button = gtk_button_new_with_label("Draw Tile");
+    g_signal_connect(ui->draw_tile_button, "clicked", 
+                    G_CALLBACK(on_draw_tile_button_clicked), ui);
+    gtk_box_pack_start(GTK_BOX(ui->control_area), ui->draw_tile_button, FALSE, FALSE, 5);
+    
+    // Tạo Quit button
+    ui->quit_button = gtk_button_new_with_label("Quit");
+    g_signal_connect(ui->quit_button, "clicked", 
+                    G_CALLBACK(on_quit_button_clicked), ui);
+    gtk_box_pack_start(GTK_BOX(ui->control_area), ui->quit_button, FALSE, FALSE, 5);
+    
+    // Tạo message label
+    ui->message_label = gtk_label_new("Welcome to Riichi Mahjong!");
+    gtk_box_pack_start(GTK_BOX(ui->main_box), ui->message_label, FALSE, FALSE, 5);
+    
+    gtk_widget_show_all(ui->window);
+}
+
+void cleanup_ui(GameUI* ui) {
+    if (ui->tile_surface) {
+        cairo_surface_destroy(ui->tile_surface);
+    }
+    free(ui);
 }
 
 void setup_colors() {
-    if (has_colors()) {
-        start_color();
-        use_default_colors();
-        
-        // Định nghĩa các màu
-        init_pair(COLOR_MANZU, COLOR_RED, COLOR_BLACK);
-        init_pair(COLOR_PINZU, COLOR_GREEN, COLOR_BLACK);
-        init_pair(COLOR_SOUZU, COLOR_BLUE, COLOR_BLACK);
-        init_pair(COLOR_HAKU, COLOR_WHITE, COLOR_BLACK);
-        init_pair(COLOR_HATSU, COLOR_GREEN, COLOR_BLACK);
-        init_pair(COLOR_CHUN, COLOR_RED, COLOR_BLACK);
-        init_pair(COLOR_HONOR, COLOR_YELLOW, COLOR_BLACK);
-    }
+    // Colors are handled by GTK/Cairo
 }
 
-void draw_game_board(Player* players[4], int current_player, Tile* wall_tiles, int wall_count) {
-    clear();
-    
-    // Vẽ tiêu đề
-    attron(A_BOLD);
-    mvprintw(0, 0, "=== RIICHI MAHJONG ===");
-    attroff(A_BOLD);
-    
-    // Vẽ tên người chơi
-    mvprintw(2, 0, "Player: %s (Score: %d)", players[0]->name, players[0]->score);
-    mvprintw(3, 0, "AI 1: %s (Score: %d)", players[1]->name, players[1]->score);
-    mvprintw(4, 0, "AI 2: %s (Score: %d)", players[2]->name, players[2]->score);
-    mvprintw(5, 0, "AI 3: %s (Score: %d)", players[3]->name, players[3]->score);
-    
-    // Vẽ bài của AI
-    draw_ai_hand(players[1], AI_HAND_Y, 0, false);
-    draw_ai_hand(players[2], AI_HAND_Y + 2, 0, false);
-    draw_ai_hand(players[3], AI_HAND_Y + 4, 0, false);
-    
-    // Vẽ khu vực loại bài
-    draw_discard_area(players);
-    
-    // Vẽ bài tường
-    draw_wall_tiles(wall_tiles, wall_count, 10, 80);
-    
-    // Vẽ bài của người chơi
-    draw_player_hand(players[0], PLAYER_HAND_Y, 0, current_player == 0);
-    
-    // Vẽ melds
-    for (int i = 0; i < 4; i++) {
-        int meld_y = (i == 0) ? PLAYER_HAND_Y - 3 : AI_HAND_Y + i * 2 - 1;
-        draw_melds(players[i], meld_y, 60);
-    }
-    
-    refresh();
+gboolean on_draw(GtkWidget* widget, cairo_t* cr, gpointer data) {
+    GameUI* ui = (GameUI*)data;
+    draw_game_board(ui);
+    return FALSE;
 }
 
-void draw_player_hand(Player* player, int y, int x, bool is_current_player) {
-    mvprintw(y, x, "Your hand:");
-    if (is_current_player) {
-        attron(A_BOLD);
-        mvprintw(y, x + 20, " [YOUR TURN]");
-        attroff(A_BOLD);
-    }
+void draw_game_board(GameUI* ui) {
+    cairo_t* cr = gdk_cairo_create(gtk_widget_get_window(ui->game_area));
     
+    // Clear background
+    cairo_set_source_rgb(cr, 0.1, 0.1, 0.1);
+    cairo_paint(cr);
+    
+    // Draw section labels
+    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 14);
+    
+    // AI Hands section
+    cairo_move_to(cr, 50, 30);
+    cairo_show_text(cr, "AI Hands:");
+    
+    // Discard Area section
+    cairo_move_to(cr, 400, 30);
+    cairo_show_text(cr, "Discard Area:");
+    
+    // Wall section
+    cairo_move_to(cr, 800, 30);
+    cairo_show_text(cr, "Wall:");
+    
+    // Player Hand section
+    cairo_move_to(cr, 50, 480);
+    cairo_show_text(cr, "Your Hand:");
+    
+    // Draw AI hands
+    draw_ai_hands(ui);
+    
+    // Draw discard area
+    draw_discard_area(ui);
+    
+    // Draw wall area
+    draw_wall_area(ui);
+    
+    // Draw player hand
+    draw_player_hand(ui);
+    
+    cairo_destroy(cr);
+    
+    // Update button states after drawing
+    highlight_buttons(ui);
+}
+
+void draw_player_hand(GameUI* ui) {
+    Player* player = ui->game->players[0];
+    int start_x = 50;
+    int y = 500; // Move down to avoid overlap
+    
+    cairo_t* cr = gdk_cairo_create(gtk_widget_get_window(ui->game_area));
+    
+    // Draw hand tiles
     for (int i = 0; i < player->hand_size; i++) {
-        int tile_x = x + i * 3;
-        draw_tile_ui(player->hand[i], y + 1, tile_x, is_current_player);
+        int x = start_x + i * (ui->tile_width + 8); // Increased spacing
+        bool highlight = (ui->waiting_for_tile_selection && i == ui->selected_tile_index);
+        draw_tile_ui(cr, player->hand[i], x, y, ui->tile_width, ui->tile_height, highlight);
+        
+        // Add clickable area for each tile
+        if (ui->waiting_for_tile_selection) {
+            // Draw a subtle border to indicate clickable area
+            cairo_set_source_rgb(cr, 1.0, 1.0, 0.0);
+            cairo_set_line_width(cr, 2.0);
+            cairo_rectangle(cr, x-2, y-2, ui->tile_width+4, ui->tile_height+4);
+            cairo_stroke(cr);
+        }
     }
-}
-
-void draw_ai_hand(Player* player, int y, int x, bool show_tiles) {
-    mvprintw(y, x, "%s's hand:", player->name);
     
-    if (show_tiles) {
-        for (int i = 0; i < player->hand_size; i++) {
-            int tile_x = x + i * 3;
-            draw_tile_ui(player->hand[i], y + 1, tile_x, false);
-        }
-    } else {
-        // Chỉ hiển thị số lượng bài
-        for (int i = 0; i < player->hand_size; i++) {
-            mvprintw(y + 1, x + i * 3, "[]");
-        }
-    }
+    // Draw melds
+    draw_melds(ui, player, y - 100, start_x);
+    
+    cairo_destroy(cr);
 }
 
-void draw_discard_area(Player* players[4]) {
-    mvprintw(DISCARD_AREA_Y, DISCARD_AREA_X, "Discard Area:");
+// Add mouse click handler
+gboolean on_game_area_button_press(GtkWidget* widget, GdkEventButton* event, gpointer data) {
+    GameUI* ui = (GameUI*)data;
+    
+    if (event->button == 1 && ui->waiting_for_tile_selection) { // Left click
+        int start_x = 50;
+        int y = 500; // Updated position
+        
+        // Check if click is in player hand area
+        if (event->y >= y && event->y <= y + ui->tile_height) {
+            for (int i = 0; i < ui->game->players[0]->hand_size; i++) {
+                int x = start_x + i * (ui->tile_width + 8); // Updated spacing
+                if (event->x >= x && event->x <= x + ui->tile_width) {
+                    // Tile clicked
+                    ui->selected_tile_index = i;
+                    hide_hand_buttons(ui);
+                    
+                    // Handle tile selection - discard the selected tile
+                    if (ui->selected_tile_index >= 0 && ui->selected_tile_index < ui->game->players[0]->hand_size) {
+                        Player* player = ui->game->players[0];
+                        Tile discarded_tile = remove_tile_from_hand(player, ui->selected_tile_index);
+                        game_discard_tile(ui->game, 0, discarded_tile);
+                        
+                        show_message(ui, "Tile discarded. Waiting for other players...");
+                        draw_game_board(ui);
+                        
+                        // Move to next player
+                        next_player(ui->game);
+                        
+                        // Reset waiting state
+                        ui->waiting_for_tile_selection = false;
+                        
+                        // Update button states
+                        highlight_buttons(ui);
+                    }
+                    return TRUE;
+                }
+            }
+        }
+    }
+    
+    return FALSE;
+}
+
+void draw_ai_hands(GameUI* ui) {
+    int start_x = 50;
+    int start_y = 50;
+    
+    cairo_t* cr = gdk_cairo_create(gtk_widget_get_window(ui->game_area));
+    
+    for (int i = 1; i < 4; i++) {
+        Player* player = ui->game->players[i];
+        int y = start_y + (i - 1) * 100; // Increased spacing
+        
+        // Draw AI hand (hidden tiles)
+        for (int j = 0; j < player->hand_size; j++) {
+            int x = start_x + j * (ui->tile_width + 5);
+            // Draw back of tile
+            cairo_set_source_rgb(cr, 0.3, 0.3, 0.3);
+            cairo_rectangle(cr, x, y, ui->tile_width, ui->tile_height);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, 0.7, 0.7, 0.7);
+            cairo_rectangle(cr, x, y, ui->tile_width, ui->tile_height);
+            cairo_stroke(cr);
+        }
+        
+        // Draw melds for AI
+        if (player->meld_count > 0) {
+            draw_melds(ui, player, y + ui->tile_height + 10, start_x);
+        }
+    }
+    
+    cairo_destroy(cr);
+}
+
+void draw_discard_area(GameUI* ui) {
+    int start_x = 400;
+    int start_y = 50;
+    
+    cairo_t* cr = gdk_cairo_create(gtk_widget_get_window(ui->game_area));
     
     for (int p = 0; p < 4; p++) {
-        int start_y = DISCARD_AREA_Y + 1 + p * 3;
-        mvprintw(start_y, DISCARD_AREA_X, "%s:", players[p]->name);
+        Player* player = ui->game->players[p];
+        int y = start_y + p * 100; // Increased spacing
         
-        for (int i = 0; i < players[p]->discard_count && i < 10; i++) {
-            int tile_x = DISCARD_AREA_X + 10 + i * 3;
-            draw_tile_ui(players[p]->discard_pile[i], start_y + 1, tile_x, false);
+        // Draw label for each player's discard area
+        cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 12);
+        char label[50]; // Increased buffer size
+        snprintf(label, sizeof(label), "%s's discards:", player->name);
+        cairo_move_to(cr, start_x - 150, y + ui->tile_height/2);
+        cairo_show_text(cr, label);
+        
+        // Draw discarded tiles
+        for (int i = 0; i < player->discard_count && i < 12; i++) { // Limit to 12 tiles per row
+            int row = i / 6;
+            int col = i % 6;
+            int x = start_x + col * (ui->tile_width + 5);
+            int tile_y = y + row * (ui->tile_height + 5);
+            draw_tile_ui(cr, player->discard_pile[i], x, tile_y, ui->tile_width, ui->tile_height, false);
         }
     }
+    
+    cairo_destroy(cr);
 }
 
-void draw_wall_tiles(Tile* wall_tiles, int wall_count, int y, int x) {
-    mvprintw(y, x, "Wall tiles: %d", wall_count);
+void draw_wall_area(GameUI* ui) {
+    int start_x = 800;
+    int start_y = 50;
     
-    // Hiển thị một số quân bài đầu tiên
-    int display_count = (wall_count > 10) ? 10 : wall_count;
+    // Draw wall tiles count
+    cairo_t* cr = gdk_cairo_create(gtk_widget_get_window(ui->game_area));
+    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 16);
+    
+    char wall_text[50];
+    snprintf(wall_text, sizeof(wall_text), "Wall: %d tiles", ui->game->wall_count);
+    cairo_move_to(cr, start_x, start_y);
+    cairo_show_text(cr, wall_text);
+    
+    // Draw some wall tiles
+    int display_count = (ui->game->wall_count > 10) ? 10 : ui->game->wall_count;
     for (int i = 0; i < display_count; i++) {
-        int tile_x = x + i * 3;
-        draw_tile_ui(wall_tiles[i], y + 1, tile_x, false);
+        int x = start_x + i * (ui->tile_width + 5);
+        int y = start_y + 30;
+        draw_tile_ui(cr, ui->game->wall_tiles[i], x, y, ui->tile_width, ui->tile_height, false);
     }
     
-    if (wall_count > 10) {
-        mvprintw(y + 1, x + 35, "...");
-    }
+    cairo_destroy(cr);
 }
 
-void draw_tile_ui(Tile tile, int y, int x, bool highlight) {
-    int color = get_tile_color(tile);
+void draw_tile_ui(cairo_t* cr, Tile tile, int x, int y, int width, int height, bool highlight) {
+    if (!cr) {
+        // Không thể tạo cairo context mà không có widget
+        return;
+    }
+    
+    // Set tile color
+    double r, g, b;
+    get_tile_color(tile, &r, &g, &b);
+    
+    if (highlight) {
+        cairo_set_source_rgb(cr, 1.0, 1.0, 0.0); // Yellow highlight
+    } else {
+        cairo_set_source_rgb(cr, r, g, b);
+    }
+    
+    // Draw tile background
+    cairo_rectangle(cr, x, y, width, height);
+    cairo_fill(cr);
+    
+    // Draw tile border
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    cairo_rectangle(cr, x, y, width, height);
+    cairo_stroke(cr);
+    
+    // Draw tile symbol
     const char* symbol = get_tile_symbol(tile);
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 14);
     
-    if (highlight) {
-        attron(A_REVERSE);
-    }
+    cairo_text_extents_t extents;
+    cairo_text_extents(cr, symbol, &extents);
+    int text_x = x + (width - extents.width) / 2;
+    int text_y = y + (height + extents.height) / 2;
     
-    if (color > 0) {
-        attron(COLOR_PAIR(color));
-    }
-    
-    mvprintw(y, x, "[%s]", symbol);
-    
-    if (color > 0) {
-        attroff(COLOR_PAIR(color));
-    }
-    
-    if (highlight) {
-        attroff(A_REVERSE);
-    }
+    cairo_move_to(cr, text_x, text_y);
+    cairo_show_text(cr, symbol);
 }
 
-void draw_melds(Player* player, int y, int x) {
+void draw_melds(GameUI* ui, Player* player, int y, int x) {
     if (player->meld_count == 0) return;
     
-    mvprintw(y, x, "Melds:");
+    cairo_t* cr = gdk_cairo_create(gtk_widget_get_window(ui->game_area));
+    
+    // Draw melds label
+    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 10);
+    char meld_label[20];
+    snprintf(meld_label, sizeof(meld_label), "Melds:");
+    cairo_move_to(cr, x - 50, y - 5);
+    cairo_show_text(cr, meld_label);
+    
     for (int i = 0; i < player->meld_count; i++) {
-        int meld_x = x + i * 12;
-        mvprintw(y + 1, meld_x, "(");
+        int meld_x = x + i * 120; // Increased spacing between melds
+        
+        // Draw meld background
+        cairo_set_source_rgba(cr, 0.2, 0.2, 0.2, 0.5);
+        cairo_rectangle(cr, meld_x - 5, y - 5, player->melds[i].tile_count * (ui->tile_width + 2) + 10, ui->tile_height + 10);
+        cairo_fill(cr);
         
         for (int j = 0; j < player->melds[i].tile_count; j++) {
-            draw_tile_ui(player->melds[i].tiles[j], y + 1, meld_x + 1 + j * 3, false);
+            int tile_x = meld_x + j * (ui->tile_width + 2);
+            draw_tile_ui(cr, player->melds[i].tiles[j], tile_x, y, ui->tile_width, ui->tile_height, false);
         }
-        
-        mvprintw(y + 1, meld_x + 1 + player->melds[i].tile_count * 3, ")");
     }
-}
-
-int get_player_input(Player* player) {
-    int ch = getch();
     
-    switch (ch) {
-        case '1': case '2': case '3': case '4': case '5':
-        case '6': case '7': case '8': case '9': case '0':
-            return ch - '0';
-        case 'q': case 'Q':
-            return -1; // Quit
-        case 'r': case 'R':
-            return -2; // Riichi
-        case 'p': case 'P':
-            return -3; // Pass
-        default:
-            return 0;
+    cairo_destroy(cr);
+}
+
+void show_message(GameUI* ui, const char* message) {
+    gtk_label_set_text(GTK_LABEL(ui->message_label), message);
+    gtk_widget_queue_draw(ui->game_area);
+}
+
+void show_action_menu(GameUI* ui, Player* player, Tile discarded_tile) {
+    ui->waiting_for_action = true;
+    ui->last_discarded_tile = discarded_tile;
+    
+    // Show action buttons
+    for (int i = 0; i < 5; i++) {
+        gtk_widget_show(ui->action_buttons[i]);
+    }
+    
+    // Update button states and highlight
+    highlight_buttons(ui);
+    
+    show_message(ui, "Choose an action for the discarded tile");
+}
+
+void show_hand_selection(GameUI* ui, Player* player) {
+    ui->waiting_for_tile_selection = true;
+    ui->selected_tile_index = -1;
+    
+    // Show hand buttons (optional - for backup)
+    for (int i = 0; i < player->hand_size; i++) {
+        gtk_widget_show(ui->hand_buttons[i]);
+    }
+    
+    show_message(ui, "Select a tile to discard (click directly on tiles)");
+    draw_game_board(ui); // Redraw to show clickable areas
+}
+
+void hide_action_buttons(GameUI* ui) {
+    for (int i = 0; i < 5; i++) {
+        gtk_widget_hide(ui->action_buttons[i]);
+    }
+    ui->waiting_for_action = false;
+}
+
+void hide_hand_buttons(GameUI* ui) {
+    for (int i = 0; i < 14; i++) {
+        gtk_widget_hide(ui->hand_buttons[i]);
+    }
+    ui->waiting_for_tile_selection = false;
+}
+
+void update_button_states(GameUI* ui) {
+    Player* player = ui->game->players[0];
+    
+    // Check Riichi conditions
+    if (check_riichi_conditions(player) && !player->is_riichi) {
+        gtk_widget_set_sensitive(ui->riichi_button, TRUE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(ui->riichi_button), "highlight-button");
+        gtk_style_context_remove_class(gtk_widget_get_style_context(ui->riichi_button), "normal-button");
+    } else {
+        gtk_widget_set_sensitive(ui->riichi_button, FALSE);
+        gtk_style_context_remove_class(gtk_widget_get_style_context(ui->riichi_button), "highlight-button");
+        gtk_style_context_add_class(gtk_widget_get_style_context(ui->riichi_button), "normal-button");
+    }
+    
+    // Check Draw Tile conditions
+    if (player->hand_size < 14 && ui->game->wall_count > 0) {
+        gtk_widget_set_sensitive(ui->draw_tile_button, TRUE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(ui->draw_tile_button), "highlight-button");
+        gtk_style_context_remove_class(gtk_widget_get_style_context(ui->draw_tile_button), "normal-button");
+    } else {
+        gtk_widget_set_sensitive(ui->draw_tile_button, FALSE);
+        gtk_style_context_remove_class(gtk_widget_get_style_context(ui->draw_tile_button), "highlight-button");
+        gtk_style_context_add_class(gtk_widget_get_style_context(ui->draw_tile_button), "normal-button");
+    }
+    
+    // Check action buttons if there's a discarded tile
+    if (ui->waiting_for_action) {
+        for (int i = 0; i < 5; i++) {
+            bool can_action = false;
+            
+            switch (i) {
+                case 0: // Chi
+                    can_action = can_chi(player, ui->last_discarded_tile);
+                    break;
+                case 1: // Pon
+                    can_action = can_pon(player, ui->last_discarded_tile);
+                    break;
+                case 2: // Kan
+                    can_action = can_kan(player, ui->last_discarded_tile);
+                    break;
+                case 3: // Ron
+                    can_action = can_ron(player, ui->last_discarded_tile);
+                    break;
+                case 4: // Pass
+                    can_action = true; // Always can pass
+                    break;
+            }
+            
+            if (can_action) {
+                gtk_widget_set_sensitive(ui->action_buttons[i], TRUE);
+                gtk_style_context_add_class(gtk_widget_get_style_context(ui->action_buttons[i]), "highlight-button");
+                gtk_style_context_remove_class(gtk_widget_get_style_context(ui->action_buttons[i]), "normal-button");
+            } else {
+                gtk_widget_set_sensitive(ui->action_buttons[i], FALSE);
+                gtk_style_context_remove_class(gtk_widget_get_style_context(ui->action_buttons[i]), "highlight-button");
+                gtk_style_context_add_class(gtk_widget_get_style_context(ui->action_buttons[i]), "normal-button");
+            }
+        }
     }
 }
 
-void show_message(const char* message) {
-    int y = SCREEN_HEIGHT - 3;
-    mvprintw(y, 0, "Message: %s", message);
-    refresh();
-    sleep(2);
+void highlight_buttons(GameUI* ui) {
+    // This function will be called after any game state change
+    update_button_states(ui);
+    
+    // Force redraw of buttons
+    for (int i = 0; i < 5; i++) {
+        gtk_widget_queue_draw(ui->action_buttons[i]);
+    }
+    gtk_widget_queue_draw(ui->riichi_button);
+    gtk_widget_queue_draw(ui->draw_tile_button);
 }
 
-void show_action_menu(Player* player, Tile discarded_tile) {
-    int y = SCREEN_HEIGHT - 5;
-    mvprintw(y, 0, "Action menu for discarded tile:");
-    draw_tile_ui(discarded_tile, y, 35, true);
-    mvprintw(y + 1, 0, "1: Chi  2: Pon  3: Kan  4: Ron  5: Pass");
-    refresh();
+// Callback functions
+void on_tile_button_clicked(GtkWidget* widget, gpointer data) {
+    GameUI* ui = (GameUI*)data;
+    
+    // Find which button was clicked
+    for (int i = 0; i < 14; i++) {
+        if (widget == ui->hand_buttons[i]) {
+            if (ui->waiting_for_tile_selection) {
+                ui->selected_tile_index = i;
+                hide_hand_buttons(ui);
+                
+                // Handle tile selection - discard the selected tile
+                if (ui->selected_tile_index >= 0 && ui->selected_tile_index < ui->game->players[0]->hand_size) {
+                    Player* player = ui->game->players[0];
+                    Tile discarded_tile = remove_tile_from_hand(player, ui->selected_tile_index);
+                    game_discard_tile(ui->game, 0, discarded_tile);
+                    
+                    show_message(ui, "Tile discarded. Waiting for other players...");
+                    draw_game_board(ui);
+                    
+                    // Move to next player
+                    next_player(ui->game);
+                    
+                    // Update button states
+                    highlight_buttons(ui);
+                }
+            }
+            break;
+        }
+    }
 }
 
-int show_hand_selection(Player* player) {
-    mvprintw(SCREEN_HEIGHT - 2, 0, "Select tile to discard (1-%d): ", player->hand_size);
-    refresh();
-    return get_player_input(player);
+void on_action_button_clicked(GtkWidget* widget, gpointer data) {
+    GameUI* ui = (GameUI*)data;
+    
+    // Find which action button was clicked
+    for (int i = 0; i < 5; i++) {
+        if (widget == ui->action_buttons[i]) {
+            if (ui->waiting_for_action) {
+                hide_action_buttons(ui);
+                
+                // Handle action selection
+                switch (i) {
+                    case 0: // Chi
+                        show_message(ui, "Chi action selected");
+                        break;
+                    case 1: // Pon
+                        show_message(ui, "Pon action selected");
+                        break;
+                    case 2: // Kan
+                        show_message(ui, "Kan action selected");
+                        break;
+                    case 3: // Ron
+                        show_message(ui, "Ron action selected");
+                        break;
+                    case 4: // Pass
+                        show_message(ui, "Pass action selected");
+                        break;
+                }
+            }
+            break;
+        }
+    }
 }
 
-void clear_screen() {
-    clear();
+void on_riichi_button_clicked(GtkWidget* widget, gpointer data) {
+    GameUI* ui = (GameUI*)data;
+    Player* player = ui->game->players[0];
+    
+    if (check_riichi_conditions(player)) {
+        player->is_riichi = true;
+        ui->game->riichi_sticks++;
+        show_message(ui, "Riichi declared!");
+        highlight_buttons(ui);
+    } else {
+        show_message(ui, "Cannot declare Riichi!");
+    }
 }
 
-void refresh_screen() {
-    refresh();
+void on_draw_tile_button_clicked(GtkWidget* widget, gpointer data) {
+    GameUI* ui = (GameUI*)data;
+    Player* player = ui->game->players[0];
+    
+    // Draw a tile if hand is not full
+    if (player->hand_size < 14) {
+        Tile drawn_tile = draw_tile(ui->game);
+        add_tile_to_hand(player, drawn_tile);
+        sort_hand(player);
+        show_message(ui, "Tile drawn. Click on a tile to discard:");
+        draw_game_board(ui);
+        show_hand_selection(ui, player);
+        highlight_buttons(ui);
+    } else {
+        show_message(ui, "Hand is full. Click on a tile to discard:");
+        show_hand_selection(ui, player);
+        highlight_buttons(ui);
+    }
 }
 
-int get_tile_color(Tile tile) {
+void on_quit_button_clicked(GtkWidget* widget, gpointer data) {
+    GameUI* ui = (GameUI*)data;
+    ui->game->state = GAME_STATE_END;
+    gtk_main_quit();
+}
+
+void clear_screen(GameUI* ui) {
+    gtk_widget_queue_draw(ui->game_area);
+}
+
+void refresh_screen(GameUI* ui) {
+    gtk_widget_queue_draw(ui->game_area);
+}
+
+void get_tile_color(Tile tile, double* r, double* g, double* b) {
     if (tile.type == TILE_MANZU) {
-        return COLOR_MANZU;
+        *r = COLOR_MANZU_RED;
+        *g = COLOR_MANZU_GREEN;
+        *b = COLOR_MANZU_BLUE;
     } else if (tile.type == TILE_PINZU) {
-        return COLOR_PINZU;
+        *r = COLOR_PINZU_RED;
+        *g = COLOR_PINZU_GREEN;
+        *b = COLOR_PINZU_BLUE;
     } else if (tile.type == TILE_SOUZU) {
-        return COLOR_SOUZU;
+        *r = COLOR_SOUZU_RED;
+        *g = COLOR_SOUZU_GREEN;
+        *b = COLOR_SOUZU_BLUE;
     } else if (tile.type == TILE_HONOR) {
         if (tile.value == HONOR_HAKU) {
-            return COLOR_HAKU;
+            *r = COLOR_HAKU_RED;
+            *g = COLOR_HAKU_GREEN;
+            *b = COLOR_HAKU_BLUE;
         } else if (tile.value == HONOR_HATSU) {
-            return COLOR_HATSU;
+            *r = COLOR_HATSU_RED;
+            *g = COLOR_HATSU_GREEN;
+            *b = COLOR_HATSU_BLUE;
         } else if (tile.value == HONOR_CHUN) {
-            return COLOR_CHUN;
+            *r = COLOR_CHUN_RED;
+            *g = COLOR_CHUN_GREEN;
+            *b = COLOR_CHUN_BLUE;
         } else {
-            return COLOR_HONOR;
+            *r = COLOR_HONOR_RED;
+            *g = COLOR_HONOR_GREEN;
+            *b = COLOR_HONOR_BLUE;
         }
+    } else {
+        *r = 0.8;
+        *g = 0.8;
+        *b = 0.8;
     }
-    return 0;
 }
 
 const char* get_tile_symbol(Tile tile) {
